@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>成語私教 Idiom Tutor</title>
+    <!-- 引入外部資源 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDK -->
+    <script type="importmap">
+        {
+            "imports": {
+                "firebase/app": "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js",
+                "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js",
+                "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js"
+            }
+        }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@700;900&display=swap');
+        body { margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+        .serif-font { font-family: 'Noto Serif TC', serif; }
+        /* 橫向滑動動畫 */
+        @keyframes slideIn { from { transform: translateX(30px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+        .view-slide { animation: slideIn 0.5s cubic-bezier(0.16, 1, 0.3, 1); }
+        .tap-feedback:active { transform: scale(0.96); transition: transform 0.1s; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import { initializeApp } from 'firebase/app';
+        import { getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken } from 'firebase/auth';
+        import { getFirestore, collection, doc, setDoc, getDoc, onSnapshot, addDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+
+        const { useState, useEffect, useMemo } = React;
+        const { 
+            BookOpen, PlusCircle, Calendar: CalendarIcon, Settings: SettingsIcon, 
+            ChevronRight, Search, Clock, CheckCircle2, Trophy, ArrowLeft, 
+            Trash2, Bell, Heart, Loader2, Sparkles, Palette, Check, 
+            RefreshCw, Lightbulb, History, CalendarDays, X, Target
+        } = lucide;
+
+        // --- Firebase 環境變數 ---
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'idiom-tutor-pro';
+        const apiKey = ""; // Gemini API Key
+
+        const App = () => {
+            const [user, setUser] = useState(null);
+            const [view, setView] = useState('dashboard');
+            const [theme, setTheme] = useState('classical');
+            const [dailyGoal, setDailyGoal] = useState(5);
+            const [showGoalPicker, setShowGoalPicker] = useState(false);
+            const [idioms, setIdioms] = useState([]);
+            const [recentRecs, setRecentRecs] = useState([]);
+            const [loading, setLoading] = useState(true);
+            const [isFetchingDict, setIsFetchingDict] = useState(false);
+            const [isGeneratingRec, setIsGeneratingRec] = useState(false);
+            const [recommendation, setRecommendation] = useState(null);
+            const [searchTerm, setSearchTerm] = useState('');
+
+            const initialForm = { name: '', pinyin: '', meaning: '', sentence: '', category: '日常使用' };
+            const [formData, setFormData] = useState(initialForm);
+
+            // --- 認證與初始化 ---
+            useEffect(() => {
+                const init = async () => {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                };
+                init();
+                onAuthStateChanged(auth, u => {
+                    setUser(u);
+                    if (!u) setLoading(false);
+                });
+            }, []);
+
+            // --- 數據同步 ---
+            useEffect(() => {
+                if (!user) return;
+                const unsub = onSnapshot(collection(db, 'artifacts', appId, 'users', user.uid, 'idioms'), snap => {
+                    setIdioms(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                    setLoading(false);
+                });
+                getDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'appearance')).then(d => {
+                    if (d.exists()) {
+                        if (d.data().theme) setTheme(d.data().theme);
+                        if (d.data().dailyGoal) setDailyGoal(d.data().dailyGoal);
+                    }
+                });
+                getDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'recs')).then(d => {
+                    if (d.exists() && d.data().history) setRecentRecs(d.data().history);
+                });
+                return () => unsub();
+            }, [user]);
+
+            // --- 導覽與重置邏輯 ---
+            const navigateTo = (v, reset = true) => {
+                if (reset) setFormData(initialForm);
+                setView(v);
+            };
+
+            // --- AI 推薦邏輯 (排除已學 & 最近 5 個) ---
+            const fetchRecommendation = async () => {
+                if (!user || isGeneratingRec) return;
+                setIsGeneratingRec(true);
+                const exclude = Array.from(new Set([...idioms.map(i => i.name), ...recentRecs])).join('、');
+                try {
+                    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: `排除：[${exclude}]。請推薦一個新成語。` }] }],
+                            systemInstruction: { parts: [{ text: "你是成語專家。請挑選一個優美成語。JSON 格式：{\"name\": \"...\", \"reason\": \"...\"}" }] },
+                            generationConfig: { responseMimeType: "application/json" }
+                        })
+                    });
+                    const data = JSON.parse((await res.json()).candidates[0].content.parts[0].text);
+                    setRecommendation(data);
+                    const nextHist = [data.name, ...recentRecs.filter(n => n !== data.name)].slice(0, 5);
+                    setRecentRecs(nextHist);
+                    await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'recs'), { history: nextHist }, { merge: true });
+                } catch (e) { console.error(e); } finally { setIsGeneratingRec(false); }
+            };
+
+            useEffect(() => { if (!loading && user && !recommendation) fetchRecommendation(); }, [loading, user]);
+
+            // --- AI 抓取邏輯 (讀音 + 釋義) ---
+            const fetchDict = async (name = formData.name) => {
+                if (!name) return;
+                setIsFetchingDict(true);
+                try {
+                    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: `資訊：「${name}」` }] }],
+                            systemInstruction: { parts: [{ text: "提供讀音與詳細釋義。格式：{\"pinyin\": \"...\", \"meaning\": \"...\"}" }] },
+                            generationConfig: { responseMimeType: "application/json" }
+                        })
+                    });
+                    const data = JSON.parse((await res.json()).candidates[0].content.parts[0].text);
+                    setFormData(prev => ({ ...prev, name, pinyin: data.pinyin || '', meaning: data.meaning || '' }));
+                } catch (e) { console.error(e); } finally { setIsFetchingDict(false); }
+            };
+
+            // --- 統計邏輯 ---
+            const stats = useMemo(() => {
+                const now = new Date();
+                const todayStr = now.toLocaleDateString();
+                const learnedToday = idioms.filter(i => i.learnedDate?.toDate?.().toLocaleDateString() === todayStr).length;
+                const activeDates = new Set(idioms.filter(i => i.learnedDate).map(i => i.learnedDate.toDate().toLocaleDateString()));
+                let streak = 0;
+                let check = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                while (activeDates.has(check.toLocaleDateString())) { streak++; check.setDate(check.getDate() - 1); }
+                
+                const sorted = [...idioms].sort((a,b) => (b.learnedDate?.seconds || 0) - (a.learnedDate?.seconds || 0));
+                const fiveDays = new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000);
+                
+                return { 
+                    learnedToday, streak, activeDates,
+                    recent: sorted.filter(i => i.learnedDate?.toDate && i.learnedDate.toDate() >= fiveDays),
+                    older: sorted.filter(i => !i.learnedDate?.toDate || i.learnedDate.toDate() < fiveDays)
+                };
+            }, [idioms]);
+
+            // --- 儲存成語 ---
+            const saveIdiom = async (e) => {
+                e.preventDefault();
+                if (!user || !formData.name) return;
+                const isFull = formData.pinyin && formData.meaning && formData.sentence;
+                await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'idioms'), {
+                    ...formData,
+                    createdAt: serverTimestamp(),
+                    lastReview: serverTimestamp(),
+                    learnedDate: isFull ? serverTimestamp() : null,
+                    reviewCount: 0
+                });
+                navigateTo('library');
+            };
+
+            // --- 視覺樣式定義 ---
+            const s = theme === 'modern' ? {
+                bg: "bg-slate-100", card: "bg-white border-slate-200 shadow-slate-200/50", dash: "bg-slate-900 text-white shadow-indigo-200/50",
+                accent: "text-indigo-600", accentBg: "bg-indigo-50", btn: "bg-slate-900 text-white", font: "", progress: "bg-indigo-500 shadow-[0_0_15px_rgba(99,102,241,0.5)]"
+            } : {
+                bg: "bg-[#fafaf9]", card: "bg-white border-stone-100 shadow-stone-200/50", dash: "bg-[#881337] text-white shadow-rose-200/50",
+                accent: "text-[#881337]", accentBg: "bg-rose-50", btn: "bg-[#1c1917] text-white", font: "serif-font", progress: "bg-[#eab308]"
+            };
+
+            if (loading) return <div className="h-screen flex items-center justify-center bg-[#fafaf9]"><Loader2 className="animate-spin text-[#881337]" size={32}/></div>;
+
+            return (
+                <div className={`max-w-md mx-auto min-h-screen ${s.bg} flex flex-col font-sans transition-colors duration-500 overflow-hidden`}>
+                    
+                    {/* Header */}
+                    <header className={`px-8 pt-10 pb-5 sticky top-0 z-50 border-b ${theme === 'modern' ? 'bg-white/80 border-slate-100' : 'bg-[#fafaf9]/90 border-stone-200'} backdrop-blur-md`}>
+                        <div className="flex justify-between items-center">
+                            <div className="text-left">
+                                <span className={`text-[10px] font-black ${s.accent} uppercase tracking-[0.2em] ${s.font}`}>Idiom Tutor</span>
+                                <h1 className={`text-2xl font-black flex items-center gap-2 ${s.font}`}><BookOpen size={24} className={s.accent} />成語私教</h1>
+                            </div>
+                            <div className="tap-feedback p-3 bg-stone-100 rounded-2xl cursor-pointer relative">
+                                <Bell className="text-slate-500" size={20} />
+                                {idioms.filter(i => {
+                                    if (!i.lastReview) return true;
+                                    const diff = Math.floor((Date.now() - i.lastReview.toDate().getTime()) / 86400000);
+                                    return [3, 7].includes(diff) || (diff > 7 && diff % 7 === 0);
+                                }).length > 0 && <span className={`absolute top-2 right-2 ${theme === 'modern' ? 'bg-indigo-500' : 'bg-[#881337]'} w-2 h-2 rounded-full ring-2 ring-white animate-pulse`}></span>}
+                            </div>
+                        </div>
+                    </header>
+
+                    <main className="flex-1 px-8 py-8 overflow-y-auto pb-32 overflow-x-hidden">
+                        {view === 'dashboard' && (
+                            <div className="view-slide space-y-8">
+                                <div onClick={() => setView('calendar')} className={`${s.dash} rounded-[3rem] p-10 shadow-2xl relative overflow-hidden tap-feedback group`}>
+                                    <div className="absolute -right-8 -bottom-8 opacity-5 rotate-12 group-hover:scale-110 transition-transform duration-700"><BookOpen size={200} /></div>
+                                    <div className="flex justify-between items-start relative z-10 text-left">
+                                        <div>
+                                            <p className={`opacity-40 text-[10px] font-black tracking-[0.3em] uppercase mb-4 ${s.font}`}>今日修習</p>
+                                            <div className="flex items-baseline gap-2">
+                                                <h2 className={`text-7xl font-black tracking-tighter ${s.font}`}>{stats.learnedToday}</h2>
+                                                <span className={`text-xl font-medium opacity-20 tracking-widest ${s.font}`}>/ {dailyGoal}</span>
+                                            </div>
+                                        </div>
+                                        <Trophy size={60} className={`${theme === 'modern' ? 'text-indigo-400' : 'text-[#eab308]'} group-hover:rotate-12 transition-transform`} />
+                                    </div>
+                                    <div className="mt-12 relative z-10" onClick={e => { e.stopPropagation(); setShowGoalPicker(true); }}>
+                                        <div className="flex justify-between text-[10px] font-bold uppercase opacity-40 mb-3"><span>進度 (點擊調整)</span><span>{Math.min(Math.round(stats.learnedToday/dailyGoal*100), 100)}%</span></div>
+                                        <div className="bg-white/10 h-2 rounded-full overflow-hidden p-0.5"><div className={`${s.progress} h-full rounded-full transition-all duration-1000`} style={{ width: `${Math.min(stats.learnedToday/dailyGoal*100, 100)}%` }}></div></div>
+                                    </div>
+                                </div>
+                                <div className={`p-8 rounded-[2.5rem] border-2 border-dashed ${theme === 'modern' ? 'border-slate-200' : 'border-rose-100'} bg-white text-left`}>
+                                    <div className="flex justify-between items-center mb-6">
+                                        <div className="flex items-center gap-2"><Lightbulb size={20} className={s.accent}/><h3 className={`text-lg font-black ${s.font}`}>今日薦讀</h3></div>
+                                        <button onClick={fetchRecommendation} disabled={isGeneratingRec} className="tap-feedback"><RefreshCw size={16} className={isGeneratingRec ? 'animate-spin' : ''}/></button>
+                                    </div>
+                                    {recommendation ? (
+                                        <div className="space-y-4 animate-in fade-in zoom-in duration-500">
+                                            <h4 className={`text-3xl font-black ${s.font}`}>{recommendation.name}</h4>
+                                            <p className="text-sm text-stone-400 leading-relaxed">{recommendation.reason}</p>
+                                            <button onClick={() => { navigateTo('add', false); fetchDict(recommendation.name); }} className={`w-full py-4 rounded-2xl ${s.btn} flex items-center justify-center gap-2 font-black tap-feedback tracking-widest ${s.font}`}><Sparkles size={18}/>點擊研習</button>
+                                        </div>
+                                    ) : <div className="py-10 text-center"><Loader2 className={`animate-spin ${s.accent} mx-auto`} size={32}/></div>}
+                                </div>
+                            </div>
+                        )}
+
+                        {view === 'calendar' && (
+                            <div className="view-slide space-y-6">
+                                <button onClick={() => setView('dashboard')} className={`flex items-center gap-2 ${s.accent} font-bold tap-feedback p-2 -ml-2 ${s.font}`}><ArrowLeft size={20}/> 返回</button>
+                                <div className={`rounded-[2.5rem] p-8 border ${s.card}`}>
+                                    <h2 className={`text-2xl font-black mb-8 text-left ${s.font}`}>{new Date().getFullYear()}年 {new Date().getMonth()+1}月</h2>
+                                    <div className="grid grid-cols-7 gap-2 mb-4 text-center text-[10px] font-black text-stone-300">
+                                        {['日','一','二','三','四','五','六'].map(d => <div key={d}>{d}</div>)}
+                                    </div>
+                                    <div className="grid grid-cols-7 gap-2">
+                                        {(() => {
+                                            const days = [];
+                                            const first = new Date(new Date().getFullYear(), new Date().getMonth(), 1).getDay();
+                                            const total = new Date(new Date().getFullYear(), new Date().getMonth()+1, 0).getDate();
+                                            for(let i=0; i<first; i++) days.push(null);
+                                            for(let i=1; i<=total; i++) days.push(i);
+                                            return days.map((d, idx) => {
+                                                if(!d) return <div key={idx}/>;
+                                                const active = stats.activeDates.has(new Date(new Date().getFullYear(), new Date().getMonth(), d).toLocaleDateString());
+                                                return <div key={idx} className={`aspect-square flex items-center justify-center rounded-xl text-sm font-black transition-all ${active ? (theme === 'modern' ? 'bg-indigo-600' : 'bg-[#881337]') + ' text-white scale-110 shadow-lg' : 'text-stone-400 bg-stone-50/50'}`}>{d}</div>;
+                                            });
+                                        })()}
+                                    </div>
+                                </div>
+                                <div className={`${theme === 'modern' ? 'bg-slate-900' : 'bg-[#1c1917]'} text-white p-8 rounded-[2.5rem] shadow-2xl text-left`}>
+                                    <p className="text-[10px] opacity-40 font-black uppercase mb-4">Habit Tracker</p>
+                                    <p className={`text-xl font-medium leading-relaxed ${s.font}`}>已連續堅持修習 <span className={`${theme === 'modern' ? 'text-indigo-400' : 'text-[#eab308]'} font-black text-3xl mx-1`}>{stats.streak}</span> 日。</p>
+                                </div>
+                            </div>
+                        )}
+
+                        {view === 'library' && (
+                            <div className="view-slide space-y-8 text-left">
+                                <div className="relative"><Search className="absolute left-5 top-4 text-stone-300" size={18}/><input type="text" placeholder="搜尋智慧庫..." className={`w-full pl-14 pr-6 py-4 bg-white border ${s.card} rounded-[1.5rem] outline-none shadow-sm ${s.font}`} value={searchTerm} onChange={e => setSearchTerm(e.target.value)}/></div>
+                                <section className="space-y-4">
+                                    <div className="flex items-center gap-2 text-indigo-500 ml-1"><CalendarDays size={16}/><h3 className={`text-xs font-black uppercase tracking-[0.2em] ${s.font}`}>近期研習 (五天內)</h3></div>
+                                    <div className="space-y-3">
+                                        {stats.recent.filter(i => i.name.includes(searchTerm)).map(i => (
+                                            <div key={i.id} onClick={() => { setSelectedIdiom(i); setView('detail'); }} className={`bg-white p-5 rounded-[1.5rem] border ${s.card} flex justify-between items-center tap-feedback transition-all`}>
+                                                <div><h4 className={`font-black text-xl ${s.font}`}>{i.name}</h4><p className="text-[10px] text-stone-400 font-bold tracking-widest">{i.pinyin}</p></div>
+                                                <ChevronRight size={18} className="text-stone-200" />
+                                            </div>
+                                        ))}
+                                    </div>
+                                </section>
+                                <section className="space-y-4">
+                                    <div className="flex items-center gap-2 text-stone-300 ml-1"><History size={16}/><h3 className={`text-xs font-black uppercase tracking-[0.2em] ${s.font}`}>往日積累</h3></div>
+                                    <div className="space-y-3">
+                                        {stats.older.filter(i => i.name.includes(searchTerm)).map(i => (
+                                            <div key={i.id} onClick={() => { setSelectedIdiom(i); setView('detail'); }} className={`bg-white p-5 rounded-[1.5rem] border ${s.card} flex justify-between items-center tap-feedback opacity-70`}>
+                                                <div><h4 className={`font-black text-xl ${s.font}`}>{i.name}</h4><p className="text-[10px] text-stone-400">{i.pinyin}</p></div>
+                                                <ChevronRight size={18} className="text-stone-100" />
+                                            </div>
+                                        ))}
+                                    </div>
+                                </section>
+                            </div>
+                        )}
+
+                        {view === 'add' && (
+                            <div className="view-slide space-y-8 text-left">
+                                <button onClick={() => navigateTo('dashboard')} className={`flex items-center gap-2 ${s.accent} font-black tap-feedback px-4 py-2 ${s.accentBg} rounded-xl w-fit ${s.font}`}><ArrowLeft size={18} /> 返回</button>
+                                <div className="flex justify-between items-end px-2">
+                                    <h2 className={`text-4xl font-black tracking-tighter ${s.font}`}>研習新辭</h2>
+                                    <button onClick={() => fetchDict()} disabled={!formData.name || isFetchingDict} className={`flex items-center gap-2 text-[10px] font-black ${s.accent} bg-white border border-stone-200 px-5 py-3 rounded-xl tap-feedback disabled:opacity-30 shadow-sm ${s.font}`}>{isFetchingDict ? <Loader2 className="animate-spin" size={14}/> : <Sparkles size={14}/>} AI 抓取</button>
+                                </div>
+                                <form onSubmit={saveIdiom} className={`space-y-8 bg-white p-8 rounded-[2.5rem] shadow-sm border ${s.card}`}>
+                                    <div className="space-y-2"><label className="text-[10px] font-black text-stone-300 uppercase tracking-widest ml-2">成語名稱</label><input required type="text" className={`w-full p-4 bg-stone-50 border border-stone-100 rounded-xl outline-none text-xl font-black ${s.font}`} value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} /></div>
+                                    <div className="space-y-2"><label className="text-[10px] font-black text-stone-300 uppercase tracking-widest ml-2">讀音</label><input type="text" className="w-full p-4 bg-stone-50 border border-stone-100 rounded-xl font-mono text-sm" value={formData.pinyin} onChange={e => setFormData({...formData, pinyin: e.target.value})} /></div>
+                                    <div className="space-y-2"><label className="text-[10px] font-black text-stone-300 uppercase tracking-widest ml-2">釋義 (填寫後計算修習日)</label><textarea required className={`w-full p-4 bg-stone-50 border border-stone-100 rounded-xl h-32 outline-none leading-relaxed ${s.font}`} value={formData.meaning} onChange={e => setFormData({...formData, meaning: e.target.value})} /></div>
+                                    <div className="space-y-2"><label className={`text-[10px] font-black ${s.accent} uppercase tracking-widest ml-2`}>個人造句</label><textarea required className={`w-full p-4 ${s.accentBg} rounded-xl h-40 outline-none leading-relaxed ${s.font}`} value={formData.sentence} onChange={e => setFormData({...formData, sentence: e.target.value})} /></div>
+                                    <button type="submit" className={`w-full ${s.btn} py-6 rounded-3xl font-black shadow-xl tap-feedback tracking-widest ${s.font}`}>完成研習</button>
+                                </form>
+                            </div>
+                        )}
+
+                        {view === 'detail' && selectedIdiom && (
+                            <div className="view-slide space-y-8 text-left">
+                                <button onClick={() => setView('library')} className={`flex items-center gap-2 ${s.accent} font-black tap-feedback px-4 py-2 ${s.accentBg} rounded-xl w-fit ${s.font}`}><ArrowLeft size={18}/> 返回</button>
+                                <div className="text-center py-8">
+                                    <h2 className={`text-6xl font-black mb-4 tracking-tighter ${s.font}`}>{selectedIdiom.name}</h2>
+                                    <span className={`${s.accentBg} ${s.accent} px-6 py-2 rounded-full text-xs font-black font-mono inline-block`}>{selectedIdiom.pinyin}</span>
+                                </div>
+                                <div className={`bg-white rounded-[3rem] p-10 shadow-xl border ${s.card} space-y-10`}>
+                                    <div><h4 className="text-[10px] font-black text-stone-300 uppercase mb-4">釋義</h4><p className={`text-stone-700 leading-relaxed text-xl ${s.font}`}>{selectedIdiom.meaning}</p></div>
+                                    <div className="pt-10 border-t border-stone-100"><h4 className={`text-[10px] font-black ${s.accent} uppercase mb-5 flex items-center gap-2`}><Heart size={14} fill="currentColor" /> 個人造句</h4><p className={`text-stone-900 italic leading-loose text-2xl font-black border-l-4 ${theme==='modern'?'border-indigo-400':'border-[#881337]'} pl-4 ${s.font}`}>「{selectedIdiom.sentence}」</p></div>
+                                </div>
+                                <button onClick={() => { if(confirm("刪除？")) deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'idioms', selectedIdiom.id)).then(() => setView('library')); }} className="w-full text-rose-300 text-xs py-4">刪除此紀錄</button>
+                            </div>
+                        )}
+
+                        {view === 'settings' && (
+                            <div className="view-slide space-y-8 text-left">
+                                <h2 className={`text-4xl font-black tracking-tighter ${s.font}`}>設置</h2>
+                                <div className="grid grid-cols-1 gap-4">
+                                    <div onClick={() => toggleTheme('classical')} className={`p-6 rounded-[2rem] border-2 transition-all tap-feedback flex items-center justify-between ${theme === 'classical' ? 'border-[#881337] bg-rose-50 shadow-md' : 'border-stone-100 bg-white'}`}>
+                                        <div className="flex items-center gap-4"><div className="w-10 h-10 rounded-xl bg-[#881337] flex items-center justify-center text-white"><Palette size={20}/></div><p className="font-black serif-font">古風書卷</p></div>
+                                        {theme === 'classical' && <Check className="text-[#881337]" size={20}/>}
+                                    </div>
+                                    <div onClick={() => toggleTheme('modern')} className={`p-6 rounded-[2rem] border-2 transition-all tap-feedback flex items-center justify-between ${theme === 'modern' ? 'border-indigo-600 bg-indigo-50 shadow-md' : 'border-slate-100 bg-white'}`}>
+                                        <div className="flex items-center gap-4"><div className="w-10 h-10 rounded-xl bg-slate-900 flex items-center justify-center text-white"><Target size={20}/></div><p className="font-black">現代極簡</p></div>
+                                        {theme === 'modern' && <Check className="text-indigo-600" size={20}/>}
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </main>
+
+                    {showGoalPicker && (
+                        <div className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 backdrop-blur-sm" onClick={() => setShowGoalPicker(false)}>
+                            <div className="w-full max-w-md bg-white rounded-t-[3rem] p-10 animate-in slide-in-from-bottom-20 duration-500 text-left" onClick={e => e.stopPropagation()}>
+                                <div className="flex justify-between items-center mb-8"><h3 className={`text-2xl font-black ${s.font}`}>每日修習目標</h3><button onClick={() => setShowGoalPicker(false)} className="p-2 bg-slate-100 rounded-full text-slate-400"><X size={20}/></button></div>
+                                <div className="grid grid-cols-4 gap-4 mb-10">
+                                    {[1, 3, 5, 8, 10, 12, 15, 20].map(v => <button key={v} onClick={() => updateDailyGoal(v)} className={`py-4 rounded-2xl font-black text-lg transition-all tap-feedback ${dailyGoal === v ? (theme==='modern'?'bg-indigo-600':'bg-[#881337]') + ' text-white' : 'bg-slate-50 text-stone-400'}`}>{v}</button>)}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Navigation */}
+                    <nav className={`fixed bottom-0 left-0 right-0 max-w-md mx-auto bg-white/95 backdrop-blur-xl border-t border-stone-100 flex justify-around items-center py-6 px-4 z-50 rounded-t-[2.5rem] shadow-[0_-10px_30px_rgba(0,0,0,0.03)]`}>
+                        <button onClick={() => navigateTo('dashboard')} className={`flex flex-col items-center gap-1.5 transition-all tap-feedback ${view === 'dashboard' || view === 'calendar' ? 'nav-item-active' : 'text-slate-300'}`}><CalendarIcon size={22} strokeWidth={3}/><span className="text-[8px] font-black uppercase tracking-widest">首頁</span></button>
+                        <button onClick={() => navigateTo('library', false)} className={`flex flex-col items-center gap-1.5 transition-all tap-feedback ${view === 'library' || view === 'detail' ? 'nav-item-active' : 'text-slate-300'}`}><BookOpen size={22} strokeWidth={3}/><span className="text-[8px] font-black uppercase tracking-widest">智慧</span></button>
+                        <button onClick={() => navigateTo('add')} className="flex flex-col items-center -mt-16 group"><div className={`${theme === 'modern' ? 'bg-indigo-600' : 'bg-[#881337]'} text-white p-5 rounded-full shadow-2xl border-[6px] border-[#fafaf9] tap-feedback transition-all`}><PlusCircle size={28} strokeWidth={3} /></div></button>
+                        <button onClick={() => navigateTo('library', false)} className={`flex flex-col items-center gap-1.5 transition-all tap-feedback ${view === 'review' ? 'nav-item-active' : 'text-slate-300'}`}><Clock size={22} strokeWidth={3}/><span className="text-[8px] font-black uppercase tracking-widest">溫故</span></button>
+                        <button onClick={() => navigateTo('settings', false)} className={`flex flex-col items-center gap-1.5 transition-all tap-feedback ${view === 'settings' ? 'nav-item-active' : 'text-slate-300'}`}><SettingsIcon size={22} strokeWidth={3}/><span className="text-[8px] font-black uppercase tracking-widest">設置</span></button>
+                    </nav>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
